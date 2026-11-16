@@ -411,37 +411,65 @@ class VertexClassifier:
 # -------------------------------- Simulation --------------------------------
 
 
-def configure_aer_sim():
+def _aer_available_devices():
+    probe = AerSimulator()
+    if hasattr(probe, "available_devices"):
+        return tuple(probe.available_devices())
+    return ("CPU",)
+
+
+def configure_aer_sim(device: str = "cpu"):
     """
-    Create and print an `AerSimulator` configuration for local runs.
-    
-    Credit to CursorAI for the following code.
+    Create and print an `AerSimulator` for local runs on CPU or GPU.
+
+    ``device`` is ``'cpu'`` or ``'gpu'``. GPU uses Aer ``device='GPU'`` with
+    the statevector method (same pattern as ``ehands_qcrank_qsobelV3.py``).
     """
-    sim = AerSimulator()
+    device_key = str(device).strip().lower()
+    available = _aer_available_devices()
+    print(f"Aer available devices: {available}")
+
+    if device_key == "gpu":
+        if "GPU" not in available:
+            raise RuntimeError(
+                "Requested --device gpu, but AerSimulator reports no GPU. "
+                f"Available devices: {available}. "
+                "Install a CUDA-enabled qiskit-aer build, or use --device cpu."
+            )
+        sim = AerSimulator(method="statevector", device="GPU")
+        print("Using AerSimulator on GPU (method=statevector)")
+    elif device_key == "cpu":
+        sim = AerSimulator(method="statevector", device="CPU")
+        print("Using AerSimulator on CPU (method=statevector)")
+    else:
+        raise ValueError(f"Unknown device {device!r}; expected 'cpu' or 'gpu'.")
+
     print(sim)
     print(f"\nConfiguration: {sim.configuration()}")
     if hasattr(sim, "available_methods"):
         print(f"Available methods: {sim.available_methods()}")
-    else:
-        print(sim.configuration())
     if hasattr(sim, "available_devices"):
         print(f"Available devices: {sim.available_devices()}")
-    else:
-        print(sim.configuration())
     return sim
 
 
-def build_sim_backend(backend: str):
+def build_sim_backend(backend: str, device: str = "cpu"):
     """
     Return a simulation backend instance by name (
         'aer', 'fake_torino', 'fake_marrakesh', 'fake_miami', 'fake_boston'
     ).
-    
-    Credit to CursorAI for the following code.
+
+    ``device`` (``cpu``/``gpu``) applies only to ``'aer'``. Fake backends ignore it.
     """
     key = backend.lower().replace("-", "_")
     if key == "aer":
-        return configure_aer_sim()
+        return configure_aer_sim(device=device)
+    device_key = str(device).strip().lower()
+    if device_key == "gpu":
+        print(
+            f"Note: --device gpu is ignored for fake backend {key!r} "
+            "(only applies to --backend aer)."
+        )
     if key == "fake_torino":
         sim = FakeTorino()
         print(sim)
@@ -911,24 +939,67 @@ def make_torus_volume(size):
     return np.clip(1.0 - torus_r / (minor * 1.4), 0.0, 1.0).astype(np.float64)
 
 
+def load_avs_dat_volume(path):
+    """
+    Load an AVS-style volume ``.dat`` (e.g. hydrogen.dat).
+
+    Format: byte 0/1/2 = size_x/size_y/size_z; remaining bytes are unsigned
+    8-bit samples in x-fastest order. Returns a float64 volume in [0, 1] with
+    shape ``(size_x, size_y, size_z)``.
+    """
+    with open(path, "rb") as f:
+        raw = f.read()
+    if len(raw) < 3:
+        raise ValueError(f"File is too short to contain the 3-byte header: {path}")
+    size_x, size_y, size_z = raw[:3]
+    if min(size_x, size_y, size_z) == 0:
+        raise ValueError(f"Volume dimensions must be nonzero in {path}")
+    expected = size_x * size_y * size_z
+    data = np.frombuffer(raw, dtype=np.uint8, offset=3)
+    if data.size != expected:
+        raise ValueError(
+            f"Expected {expected} data bytes in {path}, found {data.size}."
+        )
+    # File order is x-fastest, then y, then z → reshape (z, y, x) then to (x, y, z).
+    volume = data.reshape((size_z, size_y, size_x)).transpose(2, 1, 0)
+    return volume.astype(np.float64) / 255.0
+
+
 DEFAULT_3D_DATASETS = ("sphere_32", "torus_32", "sphere_64", "torus_64")
+HYDROGEN_DATASET_NAMES = ("hydrogen", "hydrogen_64")
 
 
-def build_3d_volume_datasets(names=None):
-    """Return the notebook sphere/torus volumes at 32^3 and 64^3, keyed by name."""
+def build_3d_volume_datasets(names=None, *, hydrogen_path=None):
+    """Return notebook sphere/torus volumes and optional hydrogen.dat, keyed by name."""
     catalog = {
         "sphere_32": lambda: make_sphere_volume(32),
         "torus_32": lambda: make_torus_volume(32),
         "sphere_64": lambda: make_sphere_volume(64),
         "torus_64": lambda: make_torus_volume(64),
     }
+    known = list(catalog) + list(HYDROGEN_DATASET_NAMES)
     requested = tuple(DEFAULT_3D_DATASETS if names is None else names)
     out = {}
     for name in requested:
         key = str(name).strip()
+        if key in HYDROGEN_DATASET_NAMES:
+            if not hydrogen_path:
+                raise ValueError(
+                    f"Dataset {key!r} requires --hydrogen-path pointing to hydrogen.dat."
+                )
+            if not os.path.isfile(hydrogen_path):
+                raise FileNotFoundError(
+                    f"hydrogen.dat not found at {hydrogen_path!r}."
+                )
+            out[key] = load_avs_dat_volume(hydrogen_path)
+            print(
+                f"Loaded {key} from {hydrogen_path}: shape={out[key].shape}, "
+                f"range=[{out[key].min():.4f}, {out[key].max():.4f}]"
+            )
+            continue
         if key not in catalog:
             raise ValueError(
-                f"Unknown 3D dataset {key!r}; expected one of {list(catalog)}."
+                f"Unknown 3D dataset {key!r}; expected one of {known}."
             )
         out[key] = catalog[key]()
     return out
@@ -1883,7 +1954,8 @@ def qcrank_ehands_vertex_classification_image(
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
         description=(
-            "QCrank eHANDS vertex classification on 3D sphere/torus volumes. "
+            "QCrank eHANDS vertex classification on 3D volumes "
+            "(analytic sphere/torus or AVS hydrogen.dat). "
             "Volumes are flattened to 1D and partitioned into circuits (no spatial tiling). "
             "Saves stitched classification data; charts are generated separately by "
             "ehands_qcrank_vertex_classification_V2_analysis.py."
@@ -1918,8 +1990,17 @@ if __name__ == "__main__":
         nargs="+",
         default=list(DEFAULT_3D_DATASETS),
         help=(
-            "3D volumes to classify. Default: sphere_32 torus_32 sphere_64 torus_64 "
-            "(32^3 and 64^3 analytic fields from the notebook)."
+            "3D volumes to classify. Default: sphere_32 torus_32 sphere_64 torus_64. "
+            "Also accepts hydrogen / hydrogen_64 (requires --hydrogen-path)."
+        ),
+    )
+    parser.add_argument(
+        "--hydrogen-path",
+        type=str,
+        default=None,
+        help=(
+            "Path to AVS hydrogen.dat (3-byte xyz size header + uint8 voxels). "
+            "Required when --datasets includes hydrogen or hydrogen_64."
         ),
     )
     parser.add_argument(
@@ -2016,6 +2097,16 @@ if __name__ == "__main__":
         ),
     )
     parser.add_argument(
+        "--device",
+        type=str,
+        choices=("cpu", "gpu"),
+        default="cpu",
+        help=(
+            "AerSimulator device when --backend aer and --run-mode sim. "
+            "gpu requires a CUDA-enabled qiskit-aer build. Ignored for fake backends."
+        ),
+    )
+    parser.add_argument(
         "--run-mode",
         type=str,
         choices=("sim", "hardware"),
@@ -2101,7 +2192,9 @@ if __name__ == "__main__":
 
     default_circuit_sizes = (256, 4096)
     iterations = args.iterations
-    volumes = build_3d_volume_datasets(args.datasets)
+    volumes = build_3d_volume_datasets(
+        args.datasets, hydrogen_path=args.hydrogen_path
+    )
 
     hw_results = None
     if args.hw_results_dir is not None:
@@ -2156,7 +2249,7 @@ if __name__ == "__main__":
     if hw_results is not None:
         pass
     elif args.run_mode == "sim":
-        sim = build_sim_backend(args.backend)
+        sim = build_sim_backend(args.backend, device=args.device)
     else:
         if not args.ibm_backend:
             parser.error("--ibm-backend is required when --run-mode hardware.")
