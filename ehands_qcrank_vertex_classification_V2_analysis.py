@@ -532,8 +532,8 @@ def plot_volume_slices_vs_classification(
             fig.colorbar(im_err, cax=cax_err)
 
     handles = [
-        Patch(facecolor=cmap(0.0), edgecolor="black", label="Inside (class 0)"),
-        Patch(facecolor=cmap(1.0), edgecolor="black", label="Outside (class 1)"),
+        Patch(facecolor=cmap(0.0), edgecolor="black", label="Inside"),
+        Patch(facecolor=cmap(1.0), edgecolor="black", label="Outside"),
     ]
     error_handles = [
         Patch(facecolor=plt.get_cmap("RdBu_r")(0.0), edgecolor="black", label="False inside (−1)"),
@@ -553,11 +553,22 @@ def _mesh_stats(poly):
     return n_points, n_tris
 
 
-# Neutral surface so red / cyan error gradients stay readable.
+# Neutral surface so red / cyan / orange / purple error gradients stay readable.
 _MESH_BASE_COLOR = (0.78, 0.78, 0.80)
 _MESH_WIRE_COLOR = (0.32, 0.32, 0.36)
 _FALSE_OUTSIDE_RGB = np.array((0.95, 0.28, 0.12), dtype=np.float64)
 _FALSE_INSIDE_RGB = np.array((0.15, 0.82, 0.92), dtype=np.float64)
+# Extrapolated edge hits (t outside [0, 1]) from false-outside / false-inside labels.
+_EXTRAP_FALSE_OUTSIDE_RGB = np.array((0.98, 0.55, 0.08), dtype=np.float64)
+_EXTRAP_FALSE_INSIDE_RGB = np.array((0.62, 0.28, 0.86), dtype=np.float64)
+_NEIGHBOR_OFFSETS = (
+    (1, 0, 0),
+    (-1, 0, 0),
+    (0, 1, 0),
+    (0, -1, 0),
+    (0, 0, 1),
+    (0, 0, -1),
+)
 
 
 def _vtk_mesh_actor(polydata, color=_MESH_BASE_COLOR, wireframe=False, vertex_colors=False):
@@ -590,18 +601,26 @@ def _vtk_mesh_actor(polydata, color=_MESH_BASE_COLOR, wireframe=False, vertex_co
     return actor
 
 
-def _color_mesh_by_misclassified_vertices(polydata, error_xyz, error_kinds):
-    """Paint mesh vertices that lie on edges of a misclassified voxel.
+def _color_mesh_by_misclassified_vertices(
+    polydata,
+    error_xyz,
+    error_kinds,
+    volume=None,
+    isolevel=None,
+    pred_labels=None,
+):
+    """Paint mesh vertices on edges of misclassified voxels.
 
-    Those vertices get the false-outside (red) or false-inside (cyan) color.
-    Every other vertex stays the neutral base color, so each triangle that
-    touches an error vertex interpolates from that color to the base.
+    Interpolated edge hits (t in [0, 1]) use red (false outside) or cyan
+    (false inside). Extrapolated hits (t outside [0, 1]) use orange or purple
+    for the same error kinds. Other vertices stay the neutral base color.
     """
+    empty = {"n_extrap_false_outside": 0, "n_extrap_false_inside": 0}
     if polydata is None or vtk is None or numpy_to_vtk is None or vtk_to_numpy is None:
-        return
+        return empty
     n = int(polydata.GetNumberOfPoints())
     if n == 0:
-        return
+        return empty
 
     pts = np.asarray(vtk_to_numpy(polydata.GetPoints().GetData()), dtype=np.float64)
     base = np.asarray(_MESH_BASE_COLOR, dtype=np.float64)
@@ -609,21 +628,99 @@ def _color_mesh_by_misclassified_vertices(polydata, error_xyz, error_kinds):
 
     error_xyz = np.asarray(error_xyz, dtype=np.float64).reshape(-1, 3)
     kinds = np.asarray(error_kinds).astype(str).reshape(-1)
-    kind_rgb = {
+    interp_rgb = {
         "false_outside": _FALSE_OUTSIDE_RGB,
         "false_inside": _FALSE_INSIDE_RGB,
     }
-    voxel_rgb: dict[tuple[int, int, int], np.ndarray] = {}
+    extrap_rgb = {
+        "false_outside": _EXTRAP_FALSE_OUTSIDE_RGB,
+        "false_inside": _EXTRAP_FALSE_INSIDE_RGB,
+    }
+
+    vol = None if volume is None else np.asarray(volume, dtype=np.float64)
+    labs = None if pred_labels is None else np.asarray(pred_labels, dtype=np.uint8)
+    use_edge_trace = (
+        vol is not None
+        and labs is not None
+        and isolevel is not None
+        and vol.ndim == 3
+        and labs.shape == vol.shape
+    )
+
+    interp_acc = [[] for _ in range(n)]
+    extrap_acc = [[] for _ in range(n)]
+    match_tol2 = 1e-6
+
+    voxel_kind: dict[tuple[int, int, int], str] = {}
     n_err = min(error_xyz.shape[0], kinds.shape[0])
     for i in range(n_err):
-        rgb = kind_rgb.get(kinds[i])
-        if rgb is None:
+        if kinds[i] not in interp_rgb:
             continue
-        key = (int(round(float(error_xyz[i, 0]))), int(round(float(error_xyz[i, 1]))), int(round(float(error_xyz[i, 2]))))
-        prev = voxel_rgb.get(key)
-        voxel_rgb[key] = rgb.copy() if prev is None else 0.5 * (prev + rgb)
+        key = (
+            int(round(float(error_xyz[i, 0]))),
+            int(round(float(error_xyz[i, 1]))),
+            int(round(float(error_xyz[i, 2]))),
+        )
+        voxel_kind[key] = kinds[i]
 
-    if voxel_rgb:
+    if use_edge_trace and voxel_kind:
+        nx, ny, nz = vol.shape
+        iso = float(isolevel)
+        seen_edges: set[tuple[tuple[int, int, int], tuple[int, int, int]]] = set()
+        for (ex, ey, ez), _kind in voxel_kind.items():
+            if not (0 <= ex < nx and 0 <= ey < ny and 0 <= ez < nz):
+                continue
+            for dx, dy, dz in _NEIGHBOR_OFFSETS:
+                nx_, ny_, nz_ = ex + dx, ey + dy, ez + dz
+                if not (0 <= nx_ < nx and 0 <= ny_ < ny and 0 <= nz_ < nz):
+                    continue
+                a = (ex, ey, ez)
+                b = (nx_, ny_, nz_)
+                edge = (a, b) if a <= b else (b, a)
+                if edge in seen_edges:
+                    continue
+                if int(labs[a]) == int(labs[b]):
+                    continue
+                seen_edges.add(edge)
+
+                s0 = float(vol[a])
+                s1 = float(vol[b])
+                denom = s1 - s0
+                tpar = 0.5 if denom == 0.0 else (iso - s0) / denom
+                expected = np.array(
+                    (
+                        a[0] + tpar * (b[0] - a[0]),
+                        a[1] + tpar * (b[1] - a[1]),
+                        a[2] + tpar * (b[2] - a[2]),
+                    ),
+                    dtype=np.float64,
+                )
+                d2 = np.sum((pts - expected) ** 2, axis=1)
+                idx = int(np.argmin(d2))
+                if d2[idx] > match_tol2:
+                    continue
+
+                extrapolated = bool(tpar < -1e-9 or tpar > 1.0 + 1e-9)
+                end_kinds = []
+                ka = voxel_kind.get(a)
+                kb = voxel_kind.get(b)
+                if ka is not None:
+                    end_kinds.append(ka)
+                if kb is not None:
+                    end_kinds.append(kb)
+                for ek in end_kinds:
+                    if extrapolated:
+                        extrap_acc[idx].append((ek, extrap_rgb[ek].copy()))
+                    else:
+                        interp_acc[idx].append((ek, interp_rgb[ek].copy()))
+
+        for i in range(n):
+            if extrap_acc[i]:
+                colors[i] = np.mean([rgb for _, rgb in extrap_acc[i]], axis=0)
+            elif interp_acc[i]:
+                colors[i] = np.mean([rgb for _, rgb in interp_acc[i]], axis=0)
+    elif voxel_kind:
+        # Fallback: approximate with nearest grid ends (fails for far spikes).
         rounded = np.rint(pts)
         delta = np.abs(pts - rounded)
         on_vertex = np.max(delta, axis=1) <= 1e-6
@@ -638,16 +735,19 @@ def _color_mesh_by_misclassified_vertices(polydata, error_xyz, error_kinds):
             end_b[off, ax] = flo + 1
 
         for i in range(n):
-            ca = voxel_rgb.get((int(end_a[i, 0]), int(end_a[i, 1]), int(end_a[i, 2])))
-            cb = voxel_rgb.get((int(end_b[i, 0]), int(end_b[i, 1]), int(end_b[i, 2])))
-            if ca is None and cb is None:
+            ka = voxel_kind.get((int(end_a[i, 0]), int(end_a[i, 1]), int(end_a[i, 2])))
+            kb = voxel_kind.get((int(end_b[i, 0]), int(end_b[i, 1]), int(end_b[i, 2])))
+            rgbs = []
+            if ka is not None:
+                rgbs.append(interp_rgb[ka])
+            if kb is not None:
+                rgbs.append(interp_rgb[kb])
+            if not rgbs:
                 continue
-            if ca is None:
-                colors[i] = cb
-            elif cb is None or on_vertex[i]:
-                colors[i] = ca
+            if len(rgbs) == 1 or on_vertex[i]:
+                colors[i] = rgbs[0]
             else:
-                colors[i] = 0.5 * (ca + cb)
+                colors[i] = 0.5 * (rgbs[0] + rgbs[1])
 
     rgb_u8 = np.clip(np.rint(colors * 255.0), 0, 255).astype(np.uint8)
     vtk_colors = numpy_to_vtk(
@@ -658,6 +758,13 @@ def _color_mesh_by_misclassified_vertices(polydata, error_xyz, error_kinds):
     vtk_colors.SetName("Colors")
     polydata.GetPointData().SetScalars(vtk_colors)
     polydata.Modified()
+
+    n_extrap_fp = sum(1 for items in extrap_acc if any(k == "false_outside" for k, _ in items))
+    n_extrap_fn = sum(1 for items in extrap_acc if any(k == "false_inside" for k, _ in items))
+    return {
+        "n_extrap_false_outside": int(n_extrap_fp),
+        "n_extrap_false_inside": int(n_extrap_fn),
+    }
 
 
 def _vtk_outline_actor(nx, ny, nz):
@@ -750,7 +857,16 @@ def plot_marching_cubes_classical_vs_quantum(
         err_kinds = np.asarray(error_table["error_kind"]).astype(str)
     n_fp = int(np.sum(err_kinds == "false_outside"))
     n_fn = int(np.sum(err_kinds == "false_inside"))
-    _color_mesh_by_misclassified_vertices(quantum_mesh, err_xyz, err_kinds)
+    shade_stats = _color_mesh_by_misclassified_vertices(
+        quantum_mesh,
+        err_xyz,
+        err_kinds,
+        volume=volume,
+        isolevel=float(isolevel),
+        pred_labels=pred_labels,
+    )
+    n_extrap_fp = int(shade_stats.get("n_extrap_false_outside", 0))
+    n_extrap_fn = int(shade_stats.get("n_extrap_false_inside", 0))
 
     nx, ny, nz = volume.shape
     camera = vtk.vtkCamera()
@@ -785,7 +901,8 @@ def plot_marching_cubes_classical_vs_quantum(
     ren_right.AddActor(_vtk_text_actor(f"quantum MC ({n_tris_q} tris)", 0.04, 0.93))
     ren_right.AddActor(
         _vtk_text_actor(
-            f"{n_fp} false outside (red), {n_fn} false inside (cyan)",
+            f"{n_fp} FO red / {n_fn} FI cyan; "
+            f"extrap {n_extrap_fp} orange / {n_extrap_fn} purple",
             0.04,
             0.04,
         )
