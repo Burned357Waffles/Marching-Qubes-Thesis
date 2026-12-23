@@ -1,0 +1,2 @@
+x,y,z,value,isolevel,classical_residual,quantum_ev,y_true,y_pred,abs_ev_err,abs_dist_to_iso,error_kind
+16,11,20,0.5012833853592303,0.5,0.025331653373035164,-0.00023860653781904162,0,1,0.025570259910854206,0.001283385359230338,false_outside

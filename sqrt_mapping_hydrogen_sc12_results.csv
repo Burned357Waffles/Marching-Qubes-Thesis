@@ -1,0 +1,2 @@
+dataset,circuit_size,n_circuits,volume_shape,iterations,iterations_completed,mean_accuracy,mean_accuracy_sem,avg_data_recErr,avg_preprocess_s,avg_classification_s,avg_postprocess_s,avg_total_s,total_time_5iter_s,run_npz
+hydrogen,256,1024,64x64x64,1,1,0.999947,0.0,0.013863,0.0,3402.59,0.0,3402.59,3402.59,classification_runs\sqrt_mapping_hydrogen_hydrogen_sc12_circ256_iter01.npz
